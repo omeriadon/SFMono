@@ -3,7 +3,7 @@ import Foundation
 enum FontFamily: String, CaseIterable, Identifiable {
     case sfMono
     case sfPro
-    case sfCompactRounded
+    case sfProRounded
 
     var id: Self { self }
 
@@ -13,8 +13,8 @@ enum FontFamily: String, CaseIterable, Identifiable {
             "SF Mono"
         case .sfPro:
             "SF Pro"
-        case .sfCompactRounded:
-            "SF Compact Rounded"
+        case .sfProRounded:
+            "SF Pro Rounded"
         }
     }
 }

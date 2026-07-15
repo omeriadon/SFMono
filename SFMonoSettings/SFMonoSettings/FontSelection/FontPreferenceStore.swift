@@ -17,11 +17,14 @@ final class FontPreferenceStore {
 
     init() {
         let storedValue = UserDefaults.standard.string(forKey: Self.preferenceKey)
-        selection = FontFamily(rawValue: storedValue ?? "") ?? .sfMono
+        selection = storedValue == "sfCompactRounded"
+            ? .sfProRounded
+            : FontFamily(rawValue: storedValue ?? "") ?? .sfMono
     }
 
     private func saveSelection() {
         UserDefaults.standard.set(selection.rawValue, forKey: Self.preferenceKey)
+        UserDefaults.standard.synchronize()
         DistributedNotificationCenter.default().post(
             name: Self.notificationName,
             object: nil

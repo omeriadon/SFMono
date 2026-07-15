@@ -34,7 +34,7 @@ static const void *raycastUserScriptKey = &raycastUserScriptKey;
 typedef NS_ENUM(int, FontFamilyChoice) {
     FontFamilyChoiceSFMono,
     FontFamilyChoiceSFPro,
-    FontFamilyChoiceSFCompactRounded,
+    FontFamilyChoiceSFProRounded,
 };
 
 static _Atomic(int) selectedFontFamily = FontFamilyChoiceSFMono;
@@ -80,8 +80,8 @@ static NSString *FaceForFamily(FontFamilyChoice family,
         case FontFamilyChoiceSFPro:
             prefix = @"SFPro";
             break;
-        case FontFamilyChoiceSFCompactRounded:
-            prefix = @"SFCompactRounded";
+        case FontFamilyChoiceSFProRounded:
+            prefix = @"SFProRounded";
             break;
         case FontFamilyChoiceSFMono:
         default:
@@ -141,8 +141,9 @@ static void ReloadFontPreference(void) {
     FontFamilyChoice choice = FontFamilyChoiceSFMono;
     if ([storedValue isEqualToString:@"sfPro"]) {
         choice = FontFamilyChoiceSFPro;
-    } else if ([storedValue isEqualToString:@"sfCompactRounded"]) {
-        choice = FontFamilyChoiceSFCompactRounded;
+    } else if ([storedValue isEqualToString:@"sfProRounded"] ||
+               [storedValue isEqualToString:@"sfCompactRounded"]) {
+        choice = FontFamilyChoiceSFProRounded;
     }
     atomic_store(&selectedFontFamily, choice);
 }
@@ -183,6 +184,33 @@ static NSFontWeight WeightForFont(NSFont *font, NSString *requestedName) {
     return NSFontWeightRegular;
 }
 
+static CTFontRef CreateFileBackedSFMono(CGFloat size,
+                                        NSFontWeight weight,
+                                        BOOL italic) CF_RETURNS_RETAINED {
+    NSString *fileName = [NSString stringWithFormat:@"SF-Mono-%@%@.otf",
+                                                    FaceSuffix(weight),
+                                                    italic ? @"Italic" : @""];
+    NSString *path = [@"/Library/Fonts" stringByAppendingPathComponent:fileName];
+    CGDataProviderRef provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
+    if (provider == NULL) {
+        path = [NSHomeDirectory() stringByAppendingPathComponent:
+            [@"Library/Fonts" stringByAppendingPathComponent:fileName]];
+        provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
+    }
+    if (provider == NULL) {
+        return NULL;
+    }
+
+    CGFontRef graphicsFont = CGFontCreateWithDataProvider(provider);
+    CGDataProviderRelease(provider);
+    if (graphicsFont == NULL) {
+        return NULL;
+    }
+    CTFontRef font = CTFontCreateWithGraphicsFont(graphicsFont, size, NULL, NULL);
+    CGFontRelease(graphicsFont);
+    return font;
+}
+
 static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
     size = EffectiveSize(size);
     FontFamilyChoice family = CurrentFontFamily();
@@ -190,10 +218,16 @@ static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
 
     BOOL wasResolvingReplacement = isResolvingReplacement;
     isResolvingReplacement = YES;
-    NSFont *font = originalFontWithName((id)NSFont.class,
-                                        @selector(fontWithName:size:),
-                                        face,
-                                        size);
+    CTFontRef fileBackedFont = family == FontFamilyChoiceSFMono
+        ? CreateFileBackedSFMono(size, weight, italic)
+        : NULL;
+    NSFont *font = fileBackedFont == NULL ? nil : CFBridgingRelease(fileBackedFont);
+    if (font == nil) {
+        font = originalFontWithName((id)NSFont.class,
+                                    @selector(fontWithName:size:),
+                                    face,
+                                    size);
+    }
     if (font == nil && italic) {
         font = originalFontWithName((id)NSFont.class,
                                     @selector(fontWithName:size:),
@@ -267,7 +301,22 @@ static CTFontRef ResolveCTSFMono(CGFloat size, NSFontWeight weight, BOOL italic)
             (__bridge NSString *)kCTFontSizeAttribute: @(size),
             (__bridge NSString *)kCTFontCascadeListAttribute: cascade,
         });
-    CTFontRef font = originalCTFontCreateWithFontDescriptor(descriptor, size, NULL);
+    CTFontRef font = family == FontFamilyChoiceSFMono
+        ? CreateFileBackedSFMono(size, weight, italic)
+        : NULL;
+    if (font != NULL) {
+        CTFontRef cascadedFont = CTFontCreateCopyWithAttributes(font,
+                                                               size,
+                                                               NULL,
+                                                               descriptor);
+        if (cascadedFont != NULL) {
+            CFRelease(font);
+            font = cascadedFont;
+        }
+    }
+    if (font == NULL) {
+        font = originalCTFontCreateWithFontDescriptor(descriptor, size, NULL);
+    }
     CFRelease(descriptor);
 
     if (font == NULL && italic) {
@@ -616,7 +665,6 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *CurrentClockTokens(void)
     BOOL showDay = [preferences[@"ShowDayOfWeek"] boolValue];
     BOOL showDate = [preferences[@"ShowDate"] boolValue];
     BOOL showSeconds = [preferences[@"ShowSeconds"] boolValue];
-    BOOL showAMPM = [preferences[@"ShowAMPM"] boolValue];
     NSDate *now = NSDate.date;
 
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *tokens = [NSMutableArray array];
@@ -636,7 +684,7 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *CurrentClockTokens(void)
 
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.locale = NSLocale.currentLocale;
-    formatter.dateFormat = showAMPM ? @"h" : @"H";
+    formatter.dateFormat = @"h";
     AppendClockCharacters(tokens, @"hour", [formatter stringFromDate:now]);
     AppendClockCharacters(tokens, @"hour-colon", @":");
     formatter.dateFormat = @"mm";
@@ -645,11 +693,6 @@ static NSArray<NSDictionary<NSString *, NSString *> *> *CurrentClockTokens(void)
         AppendClockCharacters(tokens, @"minute-colon", @":");
         formatter.dateFormat = @"ss";
         AppendClockCharacters(tokens, @"second", [formatter stringFromDate:now]);
-    }
-    if (showAMPM) {
-        AppendClockCharacters(tokens, @"ampm-space", @" ");
-        formatter.dateFormat = @"a";
-        AppendClockCharacters(tokens, @"ampm", [formatter stringFromDate:now]);
     }
     return tokens;
 }
@@ -694,7 +737,7 @@ static void AnimateClockText(CALayer *container,
         ClockAnimation(@"opacity", @0.0, @1.0, duration)];
 
     if (!reduceMotion) {
-        outgoingLayer.filters = @[ClockBlurFilter(0.0)];
+        outgoingLayer.filters = @[ClockBlurFilter(6.0)];
         incomingLayer.filters = @[ClockBlurFilter(0.0)];
 
         [outgoingAnimations addObjectsFromArray:@[
@@ -711,6 +754,17 @@ static void AnimateClockText(CALayer *container,
 
     outgoingGroup.animations = outgoingAnimations;
     incomingGroup.animations = incomingAnimations;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    outgoingLayer.opacity = 0.0;
+    incomingLayer.opacity = 1.0;
+    if (!reduceMotion) {
+        CATransform3D outgoingTransform = CATransform3DMakeTranslation(0.0, -5.0, 0.0);
+        outgoingLayer.transform = CATransform3DScale(outgoingTransform, 0.82, 0.82, 1.0);
+        incomingLayer.transform = CATransform3DIdentity;
+    }
+    [CATransaction commit];
 
     [CATransaction begin];
     [CATransaction setCompletionBlock:^{
@@ -757,7 +811,10 @@ static void UpdateClockLayer(CALayer *clockLayer) {
     }
 
     NSArray<NSDictionary<NSString *, NSString *> *> *tokens = CurrentClockTokens();
-    NSFont *font = ResolveSFMono(12.0, NSFontWeightRegular, NO);
+    CTFontRef clockFont = CreateFileBackedSFMono(13.0, NSFontWeightMedium, NO);
+    NSFont *font = clockFont == NULL
+        ? ResolveSFMono(13.0, NSFontWeightMedium, NO)
+        : CFBridgingRelease(clockFont);
     NSDictionary *measuringAttributes = @{NSFontAttributeName: font};
     CGFloat naturalWidth = 0.0;
     NSUInteger characterCount = 0;
@@ -769,7 +826,7 @@ static void UpdateClockLayer(CALayer *clockLayer) {
     CGFloat availableWidth = MAX(1.0, clockLayer.bounds.size.width - 2.0);
     CGFloat tracking = 0.0;
     if (naturalWidth > availableWidth && characterCount > 1) {
-        tracking = MAX(-1.8,
+        tracking = MAX(-2.4,
                        (availableWidth - naturalWidth) / (CGFloat)(characterCount - 1));
     }
 
@@ -1022,6 +1079,8 @@ void LoadFunction(void *gumInterceptor) {
             return;
         }
 
+        ObserveFontPreference();
+
         Class fontClass = NSClassFromString(@"NSFont");
         if (fontClass == Nil) {
             return;
@@ -1075,6 +1134,5 @@ void LoadFunction(void *gumInterceptor) {
 
         InstallCoreTextHooks(gumInterceptor);
         InstallClockAnimation();
-        ObserveFontPreference();
     });
 }

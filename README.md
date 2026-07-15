@@ -11,7 +11,7 @@ Unsupported glyphs use an explicit fallback cascade: Menlo, then Courier, then
 SF Pro Rounded. This prevents CoreText from silently selecting Helvetica.
 
 `SFMonoSettings` is a one-view SwiftUI app with a radio-button Form for choosing
-SF Mono, SF Pro, or SF Compact Rounded. Changes are broadcast to running tweak
+SF Mono, SF Pro, or SF Pro Rounded. Changes are broadcast to running tweak
 processes through distributed preferences.
 
 `libsfmono.dylib.blacklist` excludes Font Book, stable Raycast, Raycast Beta,
