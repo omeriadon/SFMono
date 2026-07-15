@@ -3,6 +3,7 @@
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <WebKit/WebKit.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
@@ -20,10 +21,15 @@ static CTFontRef (*originalCTFontCreateWithFontDescriptor)(CTFontDescriptorRef,
 static CTLineRef (*originalCTLineCreateWithAttributedString)(CFAttributedStringRef);
 static CTTypesetterRef (*originalCTTypesetterCreateWithAttributedString)(CFAttributedStringRef);
 static CTFramesetterRef (*originalCTFramesetterCreateWithAttributedString)(CFAttributedStringRef);
-static void (*originalLayerSetContents)(CALayer *, SEL, id);
+static void (*originalLayerDisplay)(CALayer *, SEL);
 static __thread BOOL isResolvingReplacement;
 static id fontPreferenceObserver;
-static const void *clockAnimationTimestampKey = &clockAnimationTimestampKey;
+static NSTimer *clockUpdateTimer;
+static NSTimer *raycastStyleTimer;
+static const void *clockOverlayKey = &clockOverlayKey;
+static const void *clockTextLayerKey = &clockTextLayerKey;
+static const void *clockTextValueKey = &clockTextValueKey;
+static const void *raycastUserScriptKey = &raycastUserScriptKey;
 
 typedef NS_ENUM(int, FontFamilyChoice) {
     FontFamilyChoiceSFMono,
@@ -548,10 +554,14 @@ static BOOL IsMenuBarClockLayer(CALayer *layer) {
     }
 
     NSString *className = NSStringFromClass(layer.class);
+    NSString *delegateName = layer.delegate == nil
+        ? @""
+        : NSStringFromClass([layer.delegate class]);
     CGSize size = layer.bounds.size;
     return [className containsString:@"CGDrawingLayer"] &&
-           size.width >= 100.0 && size.width <= 220.0 &&
-           size.height >= 20.0 && size.height <= 40.0;
+           [delegateName containsString:@"SwiftUILayerDelegate"] &&
+           size.width >= 90.0 && size.width <= 180.0 &&
+           size.height >= 20.0 && size.height <= 35.0;
 }
 
 static CIFilter *ClockBlurFilter(CGFloat radius) {
@@ -577,23 +587,101 @@ static CAAnimation *ClockAnimation(NSString *keyPath,
     return animation;
 }
 
-static void AnimateClockContents(CALayer *layer, id outgoingContents) {
-    CALayer *superlayer = layer.superlayer;
-    if (superlayer == nil || outgoingContents == nil) {
-        return;
+static NSDictionary *ClockPreferences(void) {
+    return [[NSUserDefaults standardUserDefaults]
+        persistentDomainForName:@"com.apple.menuextra.clock"] ?: @{};
+}
+
+static void AppendClockCharacters(
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *tokens,
+    NSString *component,
+    NSString *text) {
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                             options:NSStringEnumerationByComposedCharacterSequences
+                          usingBlock:^(NSString *substring,
+                                       NSRange substringRange,
+                                       NSRange enclosingRange,
+                                       BOOL *stop) {
+        (void)enclosingRange;
+        (void)stop;
+        NSString *key = [NSString stringWithFormat:@"%@-%lu",
+                                                   component,
+                                                   (unsigned long)substringRange.location];
+        [tokens addObject:@{@"key": key, @"text": substring}];
+    }];
+}
+
+static NSArray<NSDictionary<NSString *, NSString *> *> *CurrentClockTokens(void) {
+    NSDictionary *preferences = ClockPreferences();
+    BOOL showDay = [preferences[@"ShowDayOfWeek"] boolValue];
+    BOOL showDate = [preferences[@"ShowDate"] boolValue];
+    BOOL showSeconds = [preferences[@"ShowSeconds"] boolValue];
+    BOOL showAMPM = [preferences[@"ShowAMPM"] boolValue];
+    NSDate *now = NSDate.date;
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *tokens = [NSMutableArray array];
+    if (showDay || showDate) {
+        NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
+        dateFormatter.locale = NSLocale.currentLocale;
+        if (showDay && showDate) {
+            dateFormatter.dateFormat = @"EEE d MMM";
+        } else if (showDay) {
+            dateFormatter.dateFormat = @"EEE";
+        } else {
+            dateFormatter.dateFormat = @"d MMM";
+        }
+        AppendClockCharacters(tokens, @"date", [dateFormatter stringFromDate:now]);
+        AppendClockCharacters(tokens, @"date-space", @" ");
     }
 
-    BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    CFTimeInterval duration = reduceMotion ? 0.16 : 0.34;
-    NSArray *originalFilters = layer.filters;
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = NSLocale.currentLocale;
+    formatter.dateFormat = showAMPM ? @"h" : @"H";
+    AppendClockCharacters(tokens, @"hour", [formatter stringFromDate:now]);
+    AppendClockCharacters(tokens, @"hour-colon", @":");
+    formatter.dateFormat = @"mm";
+    AppendClockCharacters(tokens, @"minute", [formatter stringFromDate:now]);
+    if (showSeconds) {
+        AppendClockCharacters(tokens, @"minute-colon", @":");
+        formatter.dateFormat = @"ss";
+        AppendClockCharacters(tokens, @"second", [formatter stringFromDate:now]);
+    }
+    if (showAMPM) {
+        AppendClockCharacters(tokens, @"ampm-space", @" ");
+        formatter.dateFormat = @"a";
+        AppendClockCharacters(tokens, @"ampm", [formatter stringFromDate:now]);
+    }
+    return tokens;
+}
 
-    CALayer *outgoingLayer = [CALayer layer];
-    outgoingLayer.frame = layer.frame;
-    outgoingLayer.contents = outgoingContents;
-    outgoingLayer.contentsGravity = layer.contentsGravity;
-    outgoingLayer.contentsScale = layer.contentsScale;
-    outgoingLayer.masksToBounds = layer.masksToBounds;
-    [superlayer insertSublayer:outgoingLayer above:layer];
+static CATextLayer *ClockTextLayer(NSString *text,
+                                   NSFont *font,
+                                   CGFloat tracking,
+                                   CGRect frame,
+                                   CGFloat scale) {
+    NSDictionary *attributes = @{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: NSColor.labelColor,
+        NSKernAttributeName: @(tracking),
+    };
+    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:text
+                                                                     attributes:attributes];
+
+    CATextLayer *textLayer = [CATextLayer layer];
+    textLayer.contentsScale = scale;
+    textLayer.alignmentMode = kCAAlignmentLeft;
+    textLayer.truncationMode = kCATruncationNone;
+    textLayer.wrapped = NO;
+    textLayer.string = attributed;
+    textLayer.frame = frame;
+    return textLayer;
+}
+
+static void AnimateClockText(CALayer *container,
+                             CATextLayer *outgoingLayer,
+                             CATextLayer *incomingLayer) {
+    BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    CFTimeInterval duration = reduceMotion ? 0.16 : 0.32;
 
     CAAnimationGroup *outgoingGroup = [CAAnimationGroup animation];
     CAAnimationGroup *incomingGroup = [CAAnimationGroup animation];
@@ -606,17 +694,17 @@ static void AnimateClockContents(CALayer *layer, id outgoingContents) {
         ClockAnimation(@"opacity", @0.0, @1.0, duration)];
 
     if (!reduceMotion) {
-        outgoingLayer.filters = @[ClockBlurFilter(6.0)];
-        layer.filters = @[ClockBlurFilter(0.0)];
+        outgoingLayer.filters = @[ClockBlurFilter(0.0)];
+        incomingLayer.filters = @[ClockBlurFilter(0.0)];
 
         [outgoingAnimations addObjectsFromArray:@[
-            ClockAnimation(@"transform.translation.y", @0.0, @(-7.0), duration),
-            ClockAnimation(@"transform.scale", @1.0, @0.78, duration),
+            ClockAnimation(@"transform.translation.y", @0.0, @(-5.0), duration),
+            ClockAnimation(@"transform.scale", @1.0, @0.82, duration),
             ClockAnimation(@"filters.clockBlur.inputRadius", @0.0, @6.0, duration),
         ]];
         [incomingAnimations addObjectsFromArray:@[
-            ClockAnimation(@"transform.translation.y", @7.0, @0.0, duration),
-            ClockAnimation(@"transform.scale", @0.78, @1.0, duration),
+            ClockAnimation(@"transform.translation.y", @5.0, @0.0, duration),
+            ClockAnimation(@"transform.scale", @0.82, @1.0, duration),
             ClockAnimation(@"filters.clockBlur.inputRadius", @6.0, @0.0, duration),
         ]];
     }
@@ -627,32 +715,151 @@ static void AnimateClockContents(CALayer *layer, id outgoingContents) {
     [CATransaction begin];
     [CATransaction setCompletionBlock:^{
         [outgoingLayer removeFromSuperlayer];
-        layer.filters = originalFilters;
     }];
     [outgoingLayer addAnimation:outgoingGroup forKey:@"sfmono.clock.outgoing"];
-    [layer addAnimation:incomingGroup forKey:@"sfmono.clock.incoming"];
+    [incomingLayer addAnimation:incomingGroup forKey:@"sfmono.clock.incoming"];
+    [CATransaction commit];
+    (void)container;
+}
+
+static void UpdateClockLayer(CALayer *clockLayer) {
+    CALayer *container = objc_getAssociatedObject(clockLayer, clockOverlayKey);
+    if (container == nil) {
+        container = [CALayer layer];
+        container.frame = clockLayer.bounds;
+        container.masksToBounds = NO;
+        container.contentsScale = clockLayer.contentsScale;
+        [clockLayer addSublayer:container];
+        objc_setAssociatedObject(clockLayer,
+                                 clockOverlayKey,
+                                 container,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    clockLayer.contents = nil;
+    container.frame = clockLayer.bounds;
+
+    NSMutableDictionary<NSString *, CATextLayer *> *layers =
+        objc_getAssociatedObject(clockLayer, clockTextLayerKey);
+    NSMutableDictionary<NSString *, NSString *> *values =
+        objc_getAssociatedObject(clockLayer, clockTextValueKey);
+    if (layers == nil) {
+        layers = [NSMutableDictionary dictionary];
+        values = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(clockLayer,
+                                 clockTextLayerKey,
+                                 layers,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(clockLayer,
+                                 clockTextValueKey,
+                                 values,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    NSArray<NSDictionary<NSString *, NSString *> *> *tokens = CurrentClockTokens();
+    NSFont *font = ResolveSFMono(12.0, NSFontWeightRegular, NO);
+    NSDictionary *measuringAttributes = @{NSFontAttributeName: font};
+    CGFloat naturalWidth = 0.0;
+    NSUInteger characterCount = 0;
+    for (NSDictionary<NSString *, NSString *> *token in tokens) {
+        NSString *text = token[@"text"];
+        naturalWidth += [text sizeWithAttributes:measuringAttributes].width;
+        characterCount += text.length;
+    }
+    CGFloat availableWidth = MAX(1.0, clockLayer.bounds.size.width - 2.0);
+    CGFloat tracking = 0.0;
+    if (naturalWidth > availableWidth && characterCount > 1) {
+        tracking = MAX(-1.8,
+                       (availableWidth - naturalWidth) / (CGFloat)(characterCount - 1));
+    }
+
+    NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:tokens.count];
+    CGFloat totalWidth = 0.0;
+    for (NSUInteger index = 0; index < tokens.count; index++) {
+        NSString *text = tokens[index][@"text"];
+        CGFloat width = [text sizeWithAttributes:measuringAttributes].width;
+        width = MAX(1.0, width);
+        [widths addObject:@(width)];
+        totalWidth += width;
+    }
+    totalWidth += tracking * (CGFloat)MAX(0, (NSInteger)tokens.count - 1);
+
+    CGFloat textHeight = ceil(font.ascender - font.descender + font.leading) + 2.0;
+    CGFloat x = floor((clockLayer.bounds.size.width - totalWidth) * 0.5);
+    CGFloat y = floor((clockLayer.bounds.size.height - textHeight) * 0.5) - 0.5;
+    NSMutableSet<NSString *> *activeKeys = [NSMutableSet setWithCapacity:tokens.count];
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSUInteger index = 0; index < tokens.count; index++) {
+        NSDictionary<NSString *, NSString *> *token = tokens[index];
+        NSString *key = token[@"key"];
+        NSString *text = token[@"text"];
+        CGFloat width = widths[index].doubleValue;
+        CGRect frame = CGRectMake(x, y, ceil(width + 1.0), textHeight);
+        x += width + tracking;
+        [activeKeys addObject:key];
+
+        CATextLayer *existingLayer = layers[key];
+        NSString *existingValue = values[key];
+        if ([existingValue isEqualToString:text]) {
+            existingLayer.frame = frame;
+            continue;
+        }
+
+        CATextLayer *incomingLayer = ClockTextLayer(text,
+                                                    font,
+                                                    0.0,
+                                                    frame,
+                                                    clockLayer.contentsScale);
+        [container addSublayer:incomingLayer];
+        layers[key] = incomingLayer;
+        values[key] = text;
+        if (existingLayer != nil) {
+            AnimateClockText(container, existingLayer, incomingLayer);
+        }
+    }
+
+    for (NSString *key in layers.allKeys.copy) {
+        if (![activeKeys containsObject:key]) {
+            [layers[key] removeFromSuperlayer];
+            [layers removeObjectForKey:key];
+            [values removeObjectForKey:key];
+        }
+    }
     [CATransaction commit];
 }
 
-static void ReplacementLayerSetContents(CALayer *layer, SEL command, id contents) {
-    id outgoingContents = layer.contents;
-    originalLayerSetContents(layer, command, contents);
-
-    if (outgoingContents == nil || contents == nil || outgoingContents == contents ||
-        !IsMenuBarClockLayer(layer)) {
+static void FindAndUpdateClockLayers(CALayer *layer, NSUInteger depth) {
+    if (layer == nil || depth > 12) {
         return;
     }
-
-    CFTimeInterval now = CACurrentMediaTime();
-    NSNumber *lastTimestamp = objc_getAssociatedObject(layer, clockAnimationTimestampKey);
-    if (lastTimestamp != nil && now - lastTimestamp.doubleValue < 0.45) {
+    if (IsMenuBarClockLayer(layer)) {
+        UpdateClockLayer(layer);
         return;
     }
-    objc_setAssociatedObject(layer,
-                             clockAnimationTimestampKey,
-                             @(now),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    AnimateClockContents(layer, outgoingContents);
+    for (CALayer *sublayer in layer.sublayers.copy) {
+        FindAndUpdateClockLayers(sublayer, depth + 1);
+    }
+}
+
+static void UpdateMenuBarClocks(void) {
+    for (NSWindow *window in NSApplication.sharedApplication.windows) {
+        CGSize size = window.frame.size;
+        if (size.width < 90.0 || size.width > 180.0 ||
+            size.height < 28.0 || size.height > 42.0) {
+            continue;
+        }
+        FindAndUpdateClockLayers(window.contentView.layer, 0);
+        FindAndUpdateClockLayers(window.contentView.superview.layer, 0);
+    }
+}
+
+static void ReplacementLayerDisplay(CALayer *layer, SEL command) {
+    originalLayerDisplay(layer, command);
+    if (objc_getAssociatedObject(layer, clockOverlayKey) != nil) {
+        layer.contents = nil;
+    }
 }
 
 static void InstallClockAnimation(void) {
@@ -660,12 +867,23 @@ static void InstallClockAnimation(void) {
         return;
     }
 
-    Method method = class_getInstanceMethod(CALayer.class, @selector(setContents:));
+    Method method = class_getInstanceMethod(CALayer.class, @selector(display));
     if (method != NULL) {
-        originalLayerSetContents = (void (*)(CALayer *, SEL, id))method_setImplementation(
+        originalLayerDisplay = (void (*)(CALayer *, SEL))method_setImplementation(
             method,
-            (IMP)ReplacementLayerSetContents);
+            (IMP)ReplacementLayerDisplay);
     }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UpdateMenuBarClocks();
+        clockUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+                                                            repeats:YES
+                                                              block:^(__unused NSTimer *timer) {
+            UpdateMenuBarClocks();
+        }];
+        clockUpdateTimer.tolerance = 0.01;
+    });
 }
 
 static void ReplaceClassMethod(Class fontClass, SEL selector, IMP replacement) {
@@ -743,12 +961,67 @@ static void InstallCoreTextHooks(void *gumInterceptor) {
     end(gumInterceptor);
 }
 
+static NSString *RaycastFontStyleScript(void) {
+    return @"(() => {"
+            "const id = 'sfmono-ammonia-style';"
+            "let style = document.getElementById(id);"
+            "if (!style) { style = document.createElement('style'); style.id = id;"
+            "(document.head || document.documentElement).appendChild(style); }"
+            "style.textContent = `html, body, body *, body *::before, body *::after {"
+            "font-family: 'SF Mono', 'SFMono-Regular', Menlo, monospace !important; }`;"
+            "})();";
+}
+
+static void StyleRaycastWebViewsInView(NSView *view) {
+    if ([view isKindOfClass:WKWebView.class]) {
+        WKWebView *webView = (WKWebView *)view;
+        if (objc_getAssociatedObject(webView, raycastUserScriptKey) == nil) {
+            WKUserScript *userScript = [[WKUserScript alloc]
+                initWithSource:RaycastFontStyleScript()
+                injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                forMainFrameOnly:NO];
+            [webView.configuration.userContentController addUserScript:userScript];
+            objc_setAssociatedObject(webView,
+                                     raycastUserScriptKey,
+                                     @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [webView evaluateJavaScript:RaycastFontStyleScript() completionHandler:nil];
+    }
+    for (NSView *subview in view.subviews.copy) {
+        StyleRaycastWebViewsInView(subview);
+    }
+}
+
+static void StyleRaycastWebViews(void) {
+    for (NSWindow *window in NSApplication.sharedApplication.windows) {
+        StyleRaycastWebViewsInView(window.contentView);
+    }
+}
+
+static void InstallRaycastStyleInjection(void) {
+    StyleRaycastWebViews();
+    raycastStyleTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                        repeats:YES
+                                                          block:^(NSTimer *timer) {
+        (void)timer;
+        StyleRaycastWebViews();
+    }];
+}
+
 __attribute__((visibility("default")))
 void LoadFunction(void *gumInterceptor) {
     (void)gumInterceptor;
 
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.raycast-x.macos"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                InstallRaycastStyleInjection();
+            });
+            return;
+        }
+
         Class fontClass = NSClassFromString(@"NSFont");
         if (fontClass == Nil) {
             return;

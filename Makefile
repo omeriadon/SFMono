@@ -12,7 +12,7 @@ CFLAGS := -Wall -Wextra -Werror -O2 -fobjc-arc -isysroot $(SDKROOT)
 LDFLAGS := -dynamiclib -install_name @rpath/$(DYLIB_NAME) \
 	-compatibility_version 1.0.0 -current_version 1.0.0 \
 	-framework AppKit -framework CoreImage -framework CoreText \
-	-framework Foundation -framework QuartzCore
+	-framework Foundation -framework QuartzCore -framework WebKit
 
 .DEFAULT_GOAL := all
 
