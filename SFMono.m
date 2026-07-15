@@ -268,10 +268,13 @@ static void FontProperties(CTFontRef font,
 static CTFontRef ReplacementCTFontCreateWithName(CFStringRef name,
                                                   CGFloat size,
                                                   const CGAffineTransform *matrix) {
-    CTFontRef original = originalCTFontCreateWithName(name, size, matrix);
     if (isResolvingReplacement) {
-        return original;
+        return originalCTFontCreateWithName(name, size, matrix);
     }
+
+    isResolvingReplacement = YES;
+    CTFontRef original = originalCTFontCreateWithName(name, size, matrix);
+    isResolvingReplacement = NO;
 
     NSFontWeight weight;
     BOOL italic;
@@ -285,10 +288,13 @@ static CTFontRef ReplacementCTFontCreateWithName(CFStringRef name,
 static CTFontRef ReplacementCTFontCreateUIFontForLanguage(CTFontUIFontType fontType,
                                                            CGFloat size,
                                                            CFStringRef language) {
-    CTFontRef original = originalCTFontCreateUIFontForLanguage(fontType, size, language);
     if (isResolvingReplacement) {
-        return original;
+        return originalCTFontCreateUIFontForLanguage(fontType, size, language);
     }
+
+    isResolvingReplacement = YES;
+    CTFontRef original = originalCTFontCreateUIFontForLanguage(fontType, size, language);
+    isResolvingReplacement = NO;
 
     NSFontWeight weight;
     BOOL italic;
@@ -306,10 +312,13 @@ static CTFontRef ReplacementCTFontCreateUIFontForLanguage(CTFontUIFontType fontT
 static CTFontRef ReplacementCTFontCreateWithFontDescriptor(CTFontDescriptorRef descriptor,
                                                             CGFloat size,
                                                             const CGAffineTransform *matrix) {
-    CTFontRef original = originalCTFontCreateWithFontDescriptor(descriptor, size, matrix);
     if (isResolvingReplacement) {
-        return original;
+        return originalCTFontCreateWithFontDescriptor(descriptor, size, matrix);
     }
+
+    isResolvingReplacement = YES;
+    CTFontRef original = originalCTFontCreateWithFontDescriptor(descriptor, size, matrix);
+    isResolvingReplacement = NO;
 
     NSFontWeight weight;
     BOOL italic;
@@ -414,10 +423,13 @@ static CTFramesetterRef ReplacementCTFramesetterCreateWithAttributedString(
 }
 
 static NSFont *ReplacementFontWithName(id self, SEL command, NSString *name, CGFloat size) {
-    NSFont *original = originalFontWithName(self, command, name, size);
     if (isResolvingReplacement) {
-        return original;
+        return originalFontWithName(self, command, name, size);
     }
+
+    isResolvingReplacement = YES;
+    NSFont *original = originalFontWithName(self, command, name, size);
+    isResolvingReplacement = NO;
 
     NSFontDescriptorSymbolicTraits traits = original.fontDescriptor.symbolicTraits;
     BOOL italic = (traits & NSFontDescriptorTraitItalic) != 0 ||
@@ -432,10 +444,13 @@ static NSFont *ReplacementFontWithDescriptor(id self,
                                               SEL command,
                                               NSFontDescriptor *descriptor,
                                               CGFloat size) {
-    NSFont *original = originalFontWithDescriptor(self, command, descriptor, size);
     if (isResolvingReplacement) {
-        return original;
+        return originalFontWithDescriptor(self, command, descriptor, size);
     }
+
+    isResolvingReplacement = YES;
+    NSFont *original = originalFontWithDescriptor(self, command, descriptor, size);
+    isResolvingReplacement = NO;
 
     NSFontDescriptorSymbolicTraits traits = original != nil
         ? original.fontDescriptor.symbolicTraits
