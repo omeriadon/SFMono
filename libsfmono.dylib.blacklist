@@ -3,3 +3,7 @@ Raycast Beta
 Raycast.app
 NotificationCenter
 codesign
+node
+com.apple.WebKit.WebContent
+com.apple.WebKit.GPU
+com.apple.WebKit.Networking
