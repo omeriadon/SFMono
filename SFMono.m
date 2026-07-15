@@ -1,8 +1,11 @@
 #import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 
 typedef NSFont *(*FontWithNameIMP)(id, SEL, NSString *, CGFloat);
 typedef NSFont *(*FontWithDescriptorIMP)(id, SEL, NSFontDescriptor *, CGFloat);
@@ -17,7 +20,22 @@ static CTFontRef (*originalCTFontCreateWithFontDescriptor)(CTFontDescriptorRef,
 static CTLineRef (*originalCTLineCreateWithAttributedString)(CFAttributedStringRef);
 static CTTypesetterRef (*originalCTTypesetterCreateWithAttributedString)(CFAttributedStringRef);
 static CTFramesetterRef (*originalCTFramesetterCreateWithAttributedString)(CFAttributedStringRef);
+static void (*originalLayerSetContents)(CALayer *, SEL, id);
 static __thread BOOL isResolvingReplacement;
+static id fontPreferenceObserver;
+static const void *clockAnimationTimestampKey = &clockAnimationTimestampKey;
+
+typedef NS_ENUM(int, FontFamilyChoice) {
+    FontFamilyChoiceSFMono,
+    FontFamilyChoiceSFPro,
+    FontFamilyChoiceSFCompactRounded,
+};
+
+static _Atomic(int) selectedFontFamily = FontFamilyChoiceSFMono;
+static NSString *const fontPreferenceDomain = @"com.omeriadon.SFMonoSettings";
+static NSString *const fontPreferenceKey = @"FontFamily";
+static NSString *const fontPreferenceNotification =
+    @"com.omeriadon.SFMonoSettings.fontFamilyChanged";
 
 typedef bool (*GumInterceptorReplaceIMP)(void *, void *, void *, void *, void **);
 typedef void (*GumInterceptorTransactionIMP)(void *);
@@ -26,7 +44,7 @@ static CGFloat EffectiveSize(CGFloat size) {
     return size > 0.0 ? size : [NSFont systemFontSize];
 }
 
-static NSString *SFMonoFace(NSFontWeight weight, BOOL italic) {
+static NSString *FaceSuffix(NSFontWeight weight) {
     NSString *suffix;
 
     if (weight >= NSFontWeightHeavy) {
@@ -45,7 +63,93 @@ static NSString *SFMonoFace(NSFontWeight weight, BOOL italic) {
         suffix = @"Regular";
     }
 
-    return [NSString stringWithFormat:@"SFMono-%@%@", suffix, italic ? @"Italic" : @""];
+    return suffix;
+}
+
+static NSString *FaceForFamily(FontFamilyChoice family,
+                               NSFontWeight weight,
+                               BOOL italic) {
+    NSString *prefix;
+    switch (family) {
+        case FontFamilyChoiceSFPro:
+            prefix = @"SFPro";
+            break;
+        case FontFamilyChoiceSFCompactRounded:
+            prefix = @"SFCompactRounded";
+            break;
+        case FontFamilyChoiceSFMono:
+        default:
+            prefix = @"SFMono";
+            break;
+    }
+    return [NSString stringWithFormat:@"%@-%@%@",
+                                      prefix,
+                                      FaceSuffix(weight),
+                                      italic ? @"Italic" : @""];
+}
+
+static NSString *MenloFace(NSFontWeight weight, BOOL italic) {
+    BOOL bold = weight >= NSFontWeightSemibold;
+    if (bold && italic) {
+        return @"Menlo-BoldItalic";
+    }
+    if (bold) {
+        return @"Menlo-Bold";
+    }
+    if (italic) {
+        return @"Menlo-Italic";
+    }
+    return @"Menlo-Regular";
+}
+
+static NSString *CourierFace(NSFontWeight weight, BOOL italic) {
+    BOOL bold = weight >= NSFontWeightSemibold;
+    if (bold && italic) {
+        return @"Courier-BoldOblique";
+    }
+    if (bold) {
+        return @"Courier-Bold";
+    }
+    if (italic) {
+        return @"Courier-Oblique";
+    }
+    return @"Courier";
+}
+
+static NSString *RoundedFallbackFace(NSFontWeight weight, BOOL italic) {
+    return [NSString stringWithFormat:@"SFProRounded-%@%@",
+                                      FaceSuffix(weight),
+                                      italic ? @"Italic" : @""];
+}
+
+static FontFamilyChoice CurrentFontFamily(void) {
+    return (FontFamilyChoice)atomic_load(&selectedFontFamily);
+}
+
+static void ReloadFontPreference(void) {
+    CFPreferencesAppSynchronize((__bridge CFStringRef)fontPreferenceDomain);
+    NSString *storedValue = CFBridgingRelease(CFPreferencesCopyAppValue(
+        (__bridge CFStringRef)fontPreferenceKey,
+        (__bridge CFStringRef)fontPreferenceDomain));
+
+    FontFamilyChoice choice = FontFamilyChoiceSFMono;
+    if ([storedValue isEqualToString:@"sfPro"]) {
+        choice = FontFamilyChoiceSFPro;
+    } else if ([storedValue isEqualToString:@"sfCompactRounded"]) {
+        choice = FontFamilyChoiceSFCompactRounded;
+    }
+    atomic_store(&selectedFontFamily, choice);
+}
+
+static void ObserveFontPreference(void) {
+    ReloadFontPreference();
+    fontPreferenceObserver = [NSDistributedNotificationCenter.defaultCenter
+        addObserverForName:fontPreferenceNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(__unused NSNotification *notification) {
+        ReloadFontPreference();
+    }];
 }
 
 static NSFontWeight WeightForFont(NSFont *font, NSString *requestedName) {
@@ -75,7 +179,8 @@ static NSFontWeight WeightForFont(NSFont *font, NSString *requestedName) {
 
 static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
     size = EffectiveSize(size);
-    NSString *face = SFMonoFace(weight, italic);
+    FontFamilyChoice family = CurrentFontFamily();
+    NSString *face = FaceForFamily(family, weight, italic);
 
     BOOL wasResolvingReplacement = isResolvingReplacement;
     isResolvingReplacement = YES;
@@ -86,14 +191,45 @@ static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
     if (font == nil && italic) {
         font = originalFontWithName((id)NSFont.class,
                                     @selector(fontWithName:size:),
-                                    SFMonoFace(weight, NO),
+                                    FaceForFamily(family, weight, NO),
                                     size);
     }
     if (font == nil) {
         font = originalFontWithName((id)NSFont.class,
                                     @selector(fontWithName:size:),
-                                    @"Menlo-Regular",
+                                    MenloFace(weight, italic),
                                     size);
+    }
+    if (font == nil) {
+        font = originalFontWithName((id)NSFont.class,
+                                    @selector(fontWithName:size:),
+                                    CourierFace(weight, italic),
+                                    size);
+    }
+    if (font == nil) {
+        font = originalFontWithName((id)NSFont.class,
+                                    @selector(fontWithName:size:),
+                                    RoundedFallbackFace(weight, italic),
+                                    size);
+    }
+
+    if (font != nil) {
+        NSArray<NSFontDescriptor *> *cascade = @[
+            [NSFontDescriptor fontDescriptorWithName:MenloFace(weight, italic) size:size],
+            [NSFontDescriptor fontDescriptorWithName:CourierFace(weight, italic) size:size],
+            [NSFontDescriptor fontDescriptorWithName:RoundedFallbackFace(weight, italic)
+                                                 size:size],
+        ];
+        NSFontDescriptor *descriptor = [font.fontDescriptor fontDescriptorByAddingAttributes:@{
+            NSFontCascadeListAttribute: cascade,
+        }];
+        NSFont *cascadedFont = originalFontWithDescriptor((id)NSFont.class,
+                                                          @selector(fontWithDescriptor:size:),
+                                                          descriptor,
+                                                          size);
+        if (cascadedFont != nil) {
+            font = cascadedFont;
+        }
     }
     isResolvingReplacement = wasResolvingReplacement;
 
@@ -101,22 +237,8 @@ static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
 }
 
 static CTFontRef ResolveCTSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
-    size = EffectiveSize(size);
-    NSString *face = SFMonoFace(weight, italic);
-
-    BOOL wasResolvingReplacement = isResolvingReplacement;
-    isResolvingReplacement = YES;
-    CTFontRef font = originalCTFontCreateWithName((__bridge CFStringRef)face, size, NULL);
-    if (font == NULL && italic) {
-        font = originalCTFontCreateWithName((__bridge CFStringRef)SFMonoFace(weight, NO),
-                                            size,
-                                            NULL);
-    }
-    if (font == NULL) {
-        font = originalCTFontCreateWithName(CFSTR("Menlo-Regular"), size, NULL);
-    }
-    isResolvingReplacement = wasResolvingReplacement;
-    return font;
+    NSFont *font = ResolveSFMono(size, weight, italic);
+    return font != nil ? CFRetain((__bridge CTFontRef)font) : NULL;
 }
 
 static void FontProperties(CTFontRef font,
@@ -363,6 +485,132 @@ static NSFont *ReplacementWeightedWidthFont(id self,
     return ResolveSFMono(size, weight, NO);
 }
 
+static BOOL IsMenuBarClockLayer(CALayer *layer) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.controlcenter"]) {
+        return NO;
+    }
+
+    NSString *className = NSStringFromClass(layer.class);
+    CGSize size = layer.bounds.size;
+    return [className containsString:@"CGDrawingLayer"] &&
+           size.width >= 100.0 && size.width <= 220.0 &&
+           size.height >= 20.0 && size.height <= 40.0;
+}
+
+static CIFilter *ClockBlurFilter(CGFloat radius) {
+    CIFilter *filter = [CIFilter filterWithName:@"CIGaussianBlur"];
+    [filter setDefaults];
+    [filter setName:@"clockBlur"];
+    [filter setValue:@(radius) forKey:kCIInputRadiusKey];
+    return filter;
+}
+
+static CAAnimation *ClockAnimation(NSString *keyPath,
+                                   id fromValue,
+                                   id toValue,
+                                   CFTimeInterval duration) {
+    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:keyPath];
+    animation.fromValue = fromValue;
+    animation.toValue = toValue;
+    animation.duration = duration;
+    animation.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2
+                                                                               :0.8
+                                                                               :0.2
+                                                                               :1.0];
+    return animation;
+}
+
+static void AnimateClockContents(CALayer *layer, id outgoingContents) {
+    CALayer *superlayer = layer.superlayer;
+    if (superlayer == nil || outgoingContents == nil) {
+        return;
+    }
+
+    BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    CFTimeInterval duration = reduceMotion ? 0.16 : 0.34;
+    NSArray *originalFilters = layer.filters;
+
+    CALayer *outgoingLayer = [CALayer layer];
+    outgoingLayer.frame = layer.frame;
+    outgoingLayer.contents = outgoingContents;
+    outgoingLayer.contentsGravity = layer.contentsGravity;
+    outgoingLayer.contentsScale = layer.contentsScale;
+    outgoingLayer.masksToBounds = layer.masksToBounds;
+    [superlayer insertSublayer:outgoingLayer above:layer];
+
+    CAAnimationGroup *outgoingGroup = [CAAnimationGroup animation];
+    CAAnimationGroup *incomingGroup = [CAAnimationGroup animation];
+    outgoingGroup.duration = duration;
+    incomingGroup.duration = duration;
+
+    NSMutableArray<CAAnimation *> *outgoingAnimations = [NSMutableArray arrayWithObject:
+        ClockAnimation(@"opacity", @1.0, @0.0, duration)];
+    NSMutableArray<CAAnimation *> *incomingAnimations = [NSMutableArray arrayWithObject:
+        ClockAnimation(@"opacity", @0.0, @1.0, duration)];
+
+    if (!reduceMotion) {
+        outgoingLayer.filters = @[ClockBlurFilter(6.0)];
+        layer.filters = @[ClockBlurFilter(0.0)];
+
+        [outgoingAnimations addObjectsFromArray:@[
+            ClockAnimation(@"transform.translation.y", @0.0, @(-7.0), duration),
+            ClockAnimation(@"transform.scale", @1.0, @0.78, duration),
+            ClockAnimation(@"filters.clockBlur.inputRadius", @0.0, @6.0, duration),
+        ]];
+        [incomingAnimations addObjectsFromArray:@[
+            ClockAnimation(@"transform.translation.y", @7.0, @0.0, duration),
+            ClockAnimation(@"transform.scale", @0.78, @1.0, duration),
+            ClockAnimation(@"filters.clockBlur.inputRadius", @6.0, @0.0, duration),
+        ]];
+    }
+
+    outgoingGroup.animations = outgoingAnimations;
+    incomingGroup.animations = incomingAnimations;
+
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        [outgoingLayer removeFromSuperlayer];
+        layer.filters = originalFilters;
+    }];
+    [outgoingLayer addAnimation:outgoingGroup forKey:@"sfmono.clock.outgoing"];
+    [layer addAnimation:incomingGroup forKey:@"sfmono.clock.incoming"];
+    [CATransaction commit];
+}
+
+static void ReplacementLayerSetContents(CALayer *layer, SEL command, id contents) {
+    id outgoingContents = layer.contents;
+    originalLayerSetContents(layer, command, contents);
+
+    if (outgoingContents == nil || contents == nil || outgoingContents == contents ||
+        !IsMenuBarClockLayer(layer)) {
+        return;
+    }
+
+    CFTimeInterval now = CACurrentMediaTime();
+    NSNumber *lastTimestamp = objc_getAssociatedObject(layer, clockAnimationTimestampKey);
+    if (lastTimestamp != nil && now - lastTimestamp.doubleValue < 0.45) {
+        return;
+    }
+    objc_setAssociatedObject(layer,
+                             clockAnimationTimestampKey,
+                             @(now),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AnimateClockContents(layer, outgoingContents);
+}
+
+static void InstallClockAnimation(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.controlcenter"]) {
+        return;
+    }
+
+    Method method = class_getInstanceMethod(CALayer.class, @selector(setContents:));
+    if (method != NULL) {
+        originalLayerSetContents = (void (*)(CALayer *, SEL, id))method_setImplementation(
+            method,
+            (IMP)ReplacementLayerSetContents);
+    }
+}
+
 static void ReplaceClassMethod(Class fontClass, SEL selector, IMP replacement) {
     Method method = class_getClassMethod(fontClass, selector);
     if (method != NULL) {
@@ -496,5 +744,7 @@ void LoadFunction(void *gumInterceptor) {
                            (IMP)ReplacementWeightedWidthFont);
 
         InstallCoreTextHooks(gumInterceptor);
+        InstallClockAnimation();
+        ObserveFontPreference();
     });
 }

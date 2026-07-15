@@ -1,0 +1,25 @@
+name: SFMonoSettings
+options:
+  bundleIdPrefix: com.omeriadon
+  deploymentTarget:
+    macOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+targets:
+  SFMonoSettings:
+    type: application
+    platform: macOS
+    sources:
+      - SFMonoSettings
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.omeriadon.SFMonoSettings
+        PRODUCT_NAME: SFMono Settings
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: SFMono Settings
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_STYLE: Automatic

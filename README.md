@@ -7,6 +7,13 @@ layout, SwiftUI-backed text, menus, controls, labels, titles, tooltips, and
 fixed-pitch requests. Draw-time attributed-string rewriting also replaces fonts
 that were cached before the tweak loaded.
 
+Unsupported glyphs use an explicit fallback cascade: Menlo, then Courier, then
+SF Pro Rounded. This prevents CoreText from silently selecting Helvetica.
+
+`SFMonoSettings` is a one-view SwiftUI app with a radio-button Form for choosing
+SF Mono, SF Pro, or SF Compact Rounded. Changes are broadcast to running tweak
+processes through distributed preferences.
+
 `libsfmono.dylib.blacklist` excludes Font Book, stable Raycast, Raycast Beta,
 and Notification Center. Every other Ammonia-eligible GUI process is selected,
 including Dock, Control Center, and SystemUIServer.
@@ -31,4 +38,13 @@ Restart affected applications after installation. Remove it with:
 
 ```sh
 make uninstall
+```
+
+## Settings app
+
+Generate the Xcode project with:
+
+```sh
+cd SFMonoSettings
+xcodegen generate
 ```
