@@ -724,7 +724,7 @@ static void AnimateClockText(CALayer *container,
                              CATextLayer *outgoingLayer,
                              CATextLayer *incomingLayer) {
     BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    CFTimeInterval duration = reduceMotion ? 0.16 : 0.32;
+    CFTimeInterval duration = reduceMotion ? 0.16 : 0.35;
 
     CAAnimationGroup *outgoingGroup = [CAAnimationGroup animation];
     CAAnimationGroup *incomingGroup = [CAAnimationGroup animation];
@@ -811,9 +811,9 @@ static void UpdateClockLayer(CALayer *clockLayer) {
     }
 
     NSArray<NSDictionary<NSString *, NSString *> *> *tokens = CurrentClockTokens();
-    CTFontRef clockFont = CreateFileBackedSFMono(13.0, NSFontWeightMedium, NO);
+    CTFontRef clockFont = CreateFileBackedSFMono(13.0, NSFontWeightSemibold, NO);
     NSFont *font = clockFont == NULL
-        ? ResolveSFMono(13.0, NSFontWeightMedium, NO)
+        ? ResolveSFMono(13.0, NSFontWeightSemibold, NO)
         : CFBridgingRelease(clockFont);
     NSDictionary *measuringAttributes = @{NSFontAttributeName: font};
     CGFloat naturalWidth = 0.0;
@@ -843,7 +843,7 @@ static void UpdateClockLayer(CALayer *clockLayer) {
 
     CGFloat textHeight = ceil(font.ascender - font.descender + font.leading) + 2.0;
     CGFloat x = floor((clockLayer.bounds.size.width - totalWidth) * 0.5);
-    CGFloat y = floor((clockLayer.bounds.size.height - textHeight) * 0.5) - 0.5;
+    CGFloat y = floor((clockLayer.bounds.size.height - textHeight) * 0.5) - 2.5;
     NSMutableSet<NSString *> *activeKeys = [NSMutableSet setWithCapacity:tokens.count];
 
     [CATransaction begin];
