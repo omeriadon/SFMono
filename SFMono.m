@@ -237,8 +237,50 @@ static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
 }
 
 static CTFontRef ResolveCTSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
-    NSFont *font = ResolveSFMono(size, weight, italic);
-    return font != nil ? CFRetain((__bridge CTFontRef)font) : NULL;
+    size = size > 0.0 ? size : 13.0;
+    FontFamilyChoice family = CurrentFontFamily();
+    NSString *primaryFace = FaceForFamily(family, weight, italic);
+
+    NSArray *cascade = @[
+        CFBridgingRelease(CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kCTFontNameAttribute: MenloFace(weight, italic),
+            (__bridge NSString *)kCTFontSizeAttribute: @(size),
+        })),
+        CFBridgingRelease(CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kCTFontNameAttribute: CourierFace(weight, italic),
+            (__bridge NSString *)kCTFontSizeAttribute: @(size),
+        })),
+        CFBridgingRelease(CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kCTFontNameAttribute: RoundedFallbackFace(weight, italic),
+            (__bridge NSString *)kCTFontSizeAttribute: @(size),
+        })),
+    ];
+    CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes(
+        (__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kCTFontNameAttribute: primaryFace,
+            (__bridge NSString *)kCTFontSizeAttribute: @(size),
+            (__bridge NSString *)kCTFontCascadeListAttribute: cascade,
+        });
+    CTFontRef font = originalCTFontCreateWithFontDescriptor(descriptor, size, NULL);
+    CFRelease(descriptor);
+
+    if (font == NULL && italic) {
+        font = originalCTFontCreateWithName(
+            (__bridge CFStringRef)FaceForFamily(family, weight, NO), size, NULL);
+    }
+    if (font == NULL) {
+        font = originalCTFontCreateWithName(
+            (__bridge CFStringRef)MenloFace(weight, italic), size, NULL);
+    }
+    if (font == NULL) {
+        font = originalCTFontCreateWithName(
+            (__bridge CFStringRef)CourierFace(weight, italic), size, NULL);
+    }
+    if (font == NULL) {
+        font = originalCTFontCreateWithName(
+            (__bridge CFStringRef)RoundedFallbackFace(weight, italic), size, NULL);
+    }
+    return font;
 }
 
 static void FontProperties(CTFontRef font,
@@ -372,11 +414,11 @@ static CFAttributedStringRef CopyWithSFMonoFonts(CFAttributedStringRef attribute
             FontProperties(font, nil, &weight, &italic);
         }
 
-        NSFont *replacement = ResolveSFMono(size, weight, italic);
-        if (replacement != nil) {
+        CTFontRef replacement = ResolveCTSFMono(size, weight, italic);
+        if (replacement != NULL) {
             [replacements addObject:@{
                 @"range": [NSValue valueWithRange:range],
-                @"font": replacement,
+                @"font": CFBridgingRelease(replacement),
             }];
         }
     }];
