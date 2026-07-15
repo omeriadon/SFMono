@@ -14,6 +14,9 @@ static CTFontRef (*originalCTFontCreateUIFontForLanguage)(CTFontUIFontType, CGFl
 static CTFontRef (*originalCTFontCreateWithFontDescriptor)(CTFontDescriptorRef,
                                                           CGFloat,
                                                           const CGAffineTransform *);
+static CTLineRef (*originalCTLineCreateWithAttributedString)(CFAttributedStringRef);
+static CTTypesetterRef (*originalCTTypesetterCreateWithAttributedString)(CFAttributedStringRef);
+static CTFramesetterRef (*originalCTFramesetterCreateWithAttributedString)(CFAttributedStringRef);
 static __thread BOOL isResolvingReplacement;
 
 typedef bool (*GumInterceptorReplaceIMP)(void *, void *, void *, void *, void **);
@@ -199,6 +202,95 @@ static CTFontRef ReplacementCTFontCreateWithFontDescriptor(CTFontDescriptorRef d
     return ResolveCTSFMono(resolvedSize, weight, italic);
 }
 
+static CFAttributedStringRef CopyWithSFMonoFonts(CFAttributedStringRef attributedString) {
+    if (attributedString == NULL) {
+        return NULL;
+    }
+
+    NSMutableAttributedString *copy = [(__bridge NSAttributedString *)attributedString mutableCopy];
+    NSRange fullRange = NSMakeRange(0, copy.length);
+    NSMutableArray<NSDictionary *> *replacements = [NSMutableArray array];
+    NSString *fontAttribute = (__bridge NSString *)kCTFontAttributeName;
+
+    [copy enumerateAttribute:fontAttribute
+                     inRange:fullRange
+                     options:0
+                  usingBlock:^(id value, NSRange range, BOOL *stop) {
+        (void)stop;
+        if (value == nil) {
+            return;
+        }
+
+        NSFontWeight weight = NSFontWeightRegular;
+        BOOL italic = NO;
+        CGFloat size = 0.0;
+
+        if ([value isKindOfClass:NSFont.class]) {
+            NSFont *font = value;
+            size = font.pointSize;
+            weight = WeightForFont(font, font.fontName);
+            italic = (font.fontDescriptor.symbolicTraits & NSFontDescriptorTraitItalic) != 0;
+        } else {
+            CFTypeRef fontValue = (__bridge CFTypeRef)value;
+            if (CFGetTypeID(fontValue) != CTFontGetTypeID()) {
+                return;
+            }
+
+            CTFontRef font = (CTFontRef)fontValue;
+            size = CTFontGetSize(font);
+            FontProperties(font, nil, &weight, &italic);
+        }
+
+        NSFont *replacement = ResolveSFMono(size, weight, italic);
+        if (replacement != nil) {
+            [replacements addObject:@{
+                @"range": [NSValue valueWithRange:range],
+                @"font": replacement,
+            }];
+        }
+    }];
+
+    for (NSDictionary *replacement in replacements) {
+        [copy addAttribute:fontAttribute
+                     value:replacement[@"font"]
+                     range:[replacement[@"range"] rangeValue]];
+    }
+
+    return CFBridgingRetain(copy);
+}
+
+static CTLineRef ReplacementCTLineCreateWithAttributedString(
+    CFAttributedStringRef attributedString) {
+    CFAttributedStringRef replacement = CopyWithSFMonoFonts(attributedString);
+    CTLineRef line = originalCTLineCreateWithAttributedString(replacement ?: attributedString);
+    if (replacement != NULL) {
+        CFRelease(replacement);
+    }
+    return line;
+}
+
+static CTTypesetterRef ReplacementCTTypesetterCreateWithAttributedString(
+    CFAttributedStringRef attributedString) {
+    CFAttributedStringRef replacement = CopyWithSFMonoFonts(attributedString);
+    CTTypesetterRef typesetter = originalCTTypesetterCreateWithAttributedString(
+        replacement ?: attributedString);
+    if (replacement != NULL) {
+        CFRelease(replacement);
+    }
+    return typesetter;
+}
+
+static CTFramesetterRef ReplacementCTFramesetterCreateWithAttributedString(
+    CFAttributedStringRef attributedString) {
+    CFAttributedStringRef replacement = CopyWithSFMonoFonts(attributedString);
+    CTFramesetterRef framesetter = originalCTFramesetterCreateWithAttributedString(
+        replacement ?: attributedString);
+    if (replacement != NULL) {
+        CFRelease(replacement);
+    }
+    return framesetter;
+}
+
 static NSFont *ReplacementFontWithName(id self, SEL command, NSString *name, CGFloat size) {
     NSFont *original = originalFontWithName(self, command, name, size);
     if (isResolvingReplacement) {
@@ -296,6 +388,9 @@ static void InstallCoreTextHooks(void *gumInterceptor) {
     void *createWithName = dlsym(RTLD_DEFAULT, "CTFontCreateWithName");
     void *createUIFont = dlsym(RTLD_DEFAULT, "CTFontCreateUIFontForLanguage");
     void *createWithDescriptor = dlsym(RTLD_DEFAULT, "CTFontCreateWithFontDescriptor");
+    void *createLine = dlsym(RTLD_DEFAULT, "CTLineCreateWithAttributedString");
+    void *createTypesetter = dlsym(RTLD_DEFAULT, "CTTypesetterCreateWithAttributedString");
+    void *createFramesetter = dlsym(RTLD_DEFAULT, "CTFramesetterCreateWithAttributedString");
 
     begin(gumInterceptor);
     if (createWithName != NULL) {
@@ -318,6 +413,27 @@ static void InstallCoreTextHooks(void *gumInterceptor) {
                 (void *)ReplacementCTFontCreateWithFontDescriptor,
                 NULL,
                 (void **)&originalCTFontCreateWithFontDescriptor);
+    }
+    if (createLine != NULL) {
+        replace(gumInterceptor,
+                createLine,
+                (void *)ReplacementCTLineCreateWithAttributedString,
+                NULL,
+                (void **)&originalCTLineCreateWithAttributedString);
+    }
+    if (createTypesetter != NULL) {
+        replace(gumInterceptor,
+                createTypesetter,
+                (void *)ReplacementCTTypesetterCreateWithAttributedString,
+                NULL,
+                (void **)&originalCTTypesetterCreateWithAttributedString);
+    }
+    if (createFramesetter != NULL) {
+        replace(gumInterceptor,
+                createFramesetter,
+                (void *)ReplacementCTFramesetterCreateWithAttributedString,
+                NULL,
+                (void **)&originalCTFramesetterCreateWithAttributedString);
     }
     end(gumInterceptor);
 }
