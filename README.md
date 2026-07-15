@@ -7,9 +7,9 @@ layout, SwiftUI-backed text, menus, controls, labels, titles, tooltips, and
 fixed-pitch requests. Draw-time attributed-string rewriting also replaces fonts
 that were cached before the tweak loaded.
 
-`libsfmono.dylib.blacklist` excludes Font Book, Raycast Beta, and Notification
-Center. Every other Ammonia-eligible GUI process is selected, including Dock,
-Control Center, and SystemUIServer.
+`libsfmono.dylib.blacklist` excludes Font Book, stable Raycast, Raycast Beta,
+and Notification Center. Every other Ammonia-eligible GUI process is selected,
+including Dock, Control Center, and SystemUIServer.
 
 ## Build
 
