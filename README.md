@@ -14,9 +14,9 @@ SF Pro Rounded. This prevents CoreText from silently selecting Helvetica.
 SF Mono, SF Pro, or SF Pro Rounded. Changes are broadcast to running tweak
 processes through distributed preferences.
 
-`libsfmono.dylib.blacklist` excludes Finder, Font Book, stable Raycast, Raycast
-Beta, and Notification Center. Every other Ammonia-eligible GUI process is
-selected, including Dock, Control Center, and SystemUIServer.
+`libsfmono.dylib.blacklist` excludes Font Book, stable Raycast, and Notification
+Center. Every other Ammonia-eligible GUI process is selected, including Finder,
+Raycast Beta, Dock, Control Center, and SystemUIServer.
 
 ## Build
 

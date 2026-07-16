@@ -184,31 +184,58 @@ static NSFontWeight WeightForFont(NSFont *font, NSString *requestedName) {
     return NSFontWeightRegular;
 }
 
+static NSDictionary<NSString *, id> *FileBackedSFMonoGraphicsFonts(void) {
+    static NSDictionary<NSString *, id> *graphicsFonts;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableDictionary<NSString *, id> *loadedFonts = [NSMutableDictionary dictionary];
+        NSArray<NSString *> *faceSuffixes = @[
+            @"Light", @"Regular", @"Medium", @"Semibold", @"Bold", @"Heavy",
+        ];
+
+        for (NSString *suffix in faceSuffixes) {
+            for (NSNumber *italicValue in @[@NO, @YES]) {
+                NSString *fileName = [NSString stringWithFormat:@"SF-Mono-%@%@.otf",
+                                                                suffix,
+                                                                italicValue.boolValue
+                                                                    ? @"Italic"
+                                                                    : @""];
+                NSString *path = [@"/Library/Fonts" stringByAppendingPathComponent:fileName];
+                CGDataProviderRef provider = CGDataProviderCreateWithFilename(
+                    path.fileSystemRepresentation);
+                if (provider == NULL) {
+                    path = [NSHomeDirectory() stringByAppendingPathComponent:
+                        [@"Library/Fonts" stringByAppendingPathComponent:fileName]];
+                    provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
+                }
+                if (provider == NULL) {
+                    continue;
+                }
+
+                CGFontRef graphicsFont = CGFontCreateWithDataProvider(provider);
+                CGDataProviderRelease(provider);
+                if (graphicsFont != NULL) {
+                    loadedFonts[fileName] = CFBridgingRelease(graphicsFont);
+                }
+            }
+        }
+        graphicsFonts = loadedFonts.copy;
+    });
+    return graphicsFonts;
+}
+
 static CTFontRef CreateFileBackedSFMono(CGFloat size,
                                         NSFontWeight weight,
                                         BOOL italic) CF_RETURNS_RETAINED {
     NSString *fileName = [NSString stringWithFormat:@"SF-Mono-%@%@.otf",
                                                     FaceSuffix(weight),
                                                     italic ? @"Italic" : @""];
-    NSString *path = [@"/Library/Fonts" stringByAppendingPathComponent:fileName];
-    CGDataProviderRef provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
-    if (provider == NULL) {
-        path = [NSHomeDirectory() stringByAppendingPathComponent:
-            [@"Library/Fonts" stringByAppendingPathComponent:fileName]];
-        provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
-    }
-    if (provider == NULL) {
-        return NULL;
-    }
-
-    CGFontRef graphicsFont = CGFontCreateWithDataProvider(provider);
-    CGDataProviderRelease(provider);
+    CGFontRef graphicsFont = (__bridge CGFontRef)FileBackedSFMonoGraphicsFonts()[fileName];
     if (graphicsFont == NULL) {
         return NULL;
     }
-    CTFontRef font = CTFontCreateWithGraphicsFont(graphicsFont, size, NULL, NULL);
-    CGFontRelease(graphicsFont);
-    return font;
+
+    return CTFontCreateWithGraphicsFont(graphicsFont, size, NULL, NULL);
 }
 
 static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
