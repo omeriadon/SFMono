@@ -35,11 +35,14 @@ typedef NS_ENUM(int, FontFamilyChoice) {
     FontFamilyChoiceSFMono,
     FontFamilyChoiceSFPro,
     FontFamilyChoiceSFProRounded,
+    FontFamilyChoiceSFCompactRounded,
 };
 
 static _Atomic(int) selectedFontFamily = FontFamilyChoiceSFMono;
 static NSString *const fontPreferenceDomain = @"com.omeriadon.SFMonoSettings";
 static NSString *const fontPreferenceKey = @"FontFamily";
+static NSString *const fontPreferenceMirrorPath =
+    @"/private/var/ammonia/core/tweaks/.sfmono-font";
 static NSString *const fontPreferenceNotification =
     @"com.omeriadon.SFMonoSettings.fontFamilyChanged";
 
@@ -82,6 +85,9 @@ static NSString *FaceForFamily(FontFamilyChoice family,
             break;
         case FontFamilyChoiceSFProRounded:
             prefix = @"SFProRounded";
+            break;
+        case FontFamilyChoiceSFCompactRounded:
+            prefix = @"SFCompactRounded";
             break;
         case FontFamilyChoiceSFMono:
         default:
@@ -137,13 +143,21 @@ static void ReloadFontPreference(void) {
     NSString *storedValue = CFBridgingRelease(CFPreferencesCopyAppValue(
         (__bridge CFStringRef)fontPreferenceKey,
         (__bridge CFStringRef)fontPreferenceDomain));
+    // Sandboxed apps can't read another app's preferences, but can read this.
+    if (storedValue == nil) {
+        storedValue = [[NSString stringWithContentsOfFile:fontPreferenceMirrorPath
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:nil]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
 
     FontFamilyChoice choice = FontFamilyChoiceSFMono;
     if ([storedValue isEqualToString:@"sfPro"]) {
         choice = FontFamilyChoiceSFPro;
-    } else if ([storedValue isEqualToString:@"sfProRounded"] ||
-               [storedValue isEqualToString:@"sfCompactRounded"]) {
+    } else if ([storedValue isEqualToString:@"sfProRounded"]) {
         choice = FontFamilyChoiceSFProRounded;
+    } else if ([storedValue isEqualToString:@"sfCompactRounded"]) {
+        choice = FontFamilyChoiceSFCompactRounded;
     }
     atomic_store(&selectedFontFamily, choice);
 }
@@ -184,53 +198,69 @@ static NSFontWeight WeightForFont(NSFont *font, NSString *requestedName) {
     return NSFontWeightRegular;
 }
 
-static NSDictionary<NSString *, id> *FileBackedSFMonoGraphicsFonts(void) {
-    static NSDictionary<NSString *, id> *graphicsFonts;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSMutableDictionary<NSString *, id> *loadedFonts = [NSMutableDictionary dictionary];
-        NSArray<NSString *> *faceSuffixes = @[
-            @"Light", @"Regular", @"Medium", @"Semibold", @"Bold", @"Heavy",
-        ];
-
-        for (NSString *suffix in faceSuffixes) {
-            for (NSNumber *italicValue in @[@NO, @YES]) {
-                NSString *fileName = [NSString stringWithFormat:@"SF-Mono-%@%@.otf",
-                                                                suffix,
-                                                                italicValue.boolValue
-                                                                    ? @"Italic"
-                                                                    : @""];
-                NSString *path = [@"/Library/Fonts" stringByAppendingPathComponent:fileName];
-                CGDataProviderRef provider = CGDataProviderCreateWithFilename(
-                    path.fileSystemRepresentation);
-                if (provider == NULL) {
-                    path = [NSHomeDirectory() stringByAppendingPathComponent:
-                        [@"Library/Fonts" stringByAppendingPathComponent:fileName]];
-                    provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
-                }
-                if (provider == NULL) {
-                    continue;
-                }
-
-                CGFontRef graphicsFont = CGFontCreateWithDataProvider(provider);
-                CGDataProviderRelease(provider);
-                if (graphicsFont != NULL) {
-                    loadedFonts[fileName] = CFBridgingRelease(graphicsFont);
-                }
-            }
-        }
-        graphicsFonts = loadedFonts.copy;
-    });
-    return graphicsFonts;
+static NSString *FontFileName(FontFamilyChoice family, NSFontWeight weight, BOOL italic) {
+    NSString *prefix;
+    switch (family) {
+        case FontFamilyChoiceSFPro:
+            prefix = @"SF-Pro-Text";
+            break;
+        case FontFamilyChoiceSFProRounded:
+            prefix = @"SF-Pro-Rounded";
+            break;
+        case FontFamilyChoiceSFCompactRounded:
+            prefix = @"SF-Compact-Rounded";
+            break;
+        case FontFamilyChoiceSFMono:
+        default:
+            prefix = @"SF-Mono";
+            break;
+    }
+    return [NSString stringWithFormat:@"%@-%@%@.otf",
+                                      prefix,
+                                      FaceSuffix(weight),
+                                      italic ? @"Italic" : @""];
 }
 
-static CTFontRef CreateFileBackedSFMono(CGFloat size,
-                                        NSFontWeight weight,
-                                        BOOL italic) CF_RETURNS_RETAINED {
-    NSString *fileName = [NSString stringWithFormat:@"SF-Mono-%@%@.otf",
-                                                    FaceSuffix(weight),
-                                                    italic ? @"Italic" : @""];
-    CGFontRef graphicsFont = (__bridge CGFontRef)FileBackedSFMonoGraphicsFonts()[fileName];
+// Loads the font straight from its file. Some processes, like the Dock, can't see
+// installed fonts by name, and CoreText gives them Helvetica instead.
+static CGFontRef FileBackedGraphicsFont(NSString *fileName) {
+    static NSMutableDictionary<NSString *, id> *graphicsFonts;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        graphicsFonts = [NSMutableDictionary dictionary];
+    });
+
+    @synchronized (graphicsFonts) {
+        id cached = graphicsFonts[fileName];
+        if (cached != nil) {
+            return cached == NSNull.null ? NULL : (__bridge CGFontRef)cached;
+        }
+
+        NSString *path = [@"/Library/Fonts" stringByAppendingPathComponent:fileName];
+        CGDataProviderRef provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
+        if (provider == NULL) {
+            path = [NSHomeDirectory() stringByAppendingPathComponent:
+                [@"Library/Fonts" stringByAppendingPathComponent:fileName]];
+            provider = CGDataProviderCreateWithFilename(path.fileSystemRepresentation);
+        }
+        CGFontRef graphicsFont = NULL;
+        if (provider != NULL) {
+            graphicsFont = CGFontCreateWithDataProvider(provider);
+            CGDataProviderRelease(provider);
+        }
+        graphicsFonts[fileName] = graphicsFont == NULL ? NSNull.null : CFBridgingRelease(graphicsFont);
+        return graphicsFont;
+    }
+}
+
+static CTFontRef CreateFileBackedFont(FontFamilyChoice family,
+                                      CGFloat size,
+                                      NSFontWeight weight,
+                                      BOOL italic) CF_RETURNS_RETAINED {
+    CGFontRef graphicsFont = FileBackedGraphicsFont(FontFileName(family, weight, italic));
+    if (graphicsFont == NULL && italic) {
+        graphicsFont = FileBackedGraphicsFont(FontFileName(family, weight, NO));
+    }
     if (graphicsFont == NULL) {
         return NULL;
     }
@@ -245,9 +275,7 @@ static NSFont *ResolveSFMono(CGFloat size, NSFontWeight weight, BOOL italic) {
 
     BOOL wasResolvingReplacement = isResolvingReplacement;
     isResolvingReplacement = YES;
-    CTFontRef fileBackedFont = family == FontFamilyChoiceSFMono
-        ? CreateFileBackedSFMono(size, weight, italic)
-        : NULL;
+    CTFontRef fileBackedFont = CreateFileBackedFont(family, size, weight, italic);
     NSFont *font = fileBackedFont == NULL ? nil : CFBridgingRelease(fileBackedFont);
     if (font == nil) {
         font = originalFontWithName((id)NSFont.class,
@@ -328,9 +356,7 @@ static CTFontRef ResolveCTSFMono(CGFloat size, NSFontWeight weight, BOOL italic)
             (__bridge NSString *)kCTFontSizeAttribute: @(size),
             (__bridge NSString *)kCTFontCascadeListAttribute: cascade,
         });
-    CTFontRef font = family == FontFamilyChoiceSFMono
-        ? CreateFileBackedSFMono(size, weight, italic)
-        : NULL;
+    CTFontRef font = CreateFileBackedFont(family, size, weight, italic);
     if (font != NULL) {
         CTFontRef cascadedFont = CTFontCreateCopyWithAttributes(font,
                                                                size,
@@ -457,6 +483,102 @@ static CTFontRef ReplacementCTFontCreateWithFontDescriptor(CTFontDescriptorRef d
     return ResolveCTSFMono(resolvedSize, weight, italic);
 }
 
+static NSMutableDictionary<NSString *, NSFont *> *menuBarFonts;
+
+// The real system font. The menu bar uses these, and the replacements leave them alone.
+static NSFont *MenuBarFont(CGFloat size, NSFontWeight weight, BOOL monospacedDigits) {
+    size = size > 0.0 ? size : 13.0;
+    NSString *key = [NSString stringWithFormat:@"%g-%g-%d", size, weight, monospacedDigits];
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        menuBarFonts = [NSMutableDictionary dictionary];
+    });
+    @synchronized (menuBarFonts) {
+        NSFont *cached = menuBarFonts[key];
+        if (cached != nil) {
+            return cached;
+        }
+    }
+
+    BOOL wasResolvingReplacement = isResolvingReplacement;
+    isResolvingReplacement = YES;
+    NSFont *font = CFBridgingRelease(CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, NULL));
+    NSMutableDictionary *attributes = [NSMutableDictionary dictionaryWithObject:@{NSFontWeightTrait: @(weight)}
+                                                                         forKey:NSFontTraitsAttribute];
+    if (monospacedDigits) {
+        attributes[NSFontFeatureSettingsAttribute] = @[@{
+            NSFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
+            NSFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector),
+        }];
+    }
+    NSFontDescriptor *descriptor = [font.fontDescriptor fontDescriptorByAddingAttributes:attributes];
+    NSFont *weighted = CFBridgingRelease(
+        CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)descriptor, size, NULL));
+    isResolvingReplacement = wasResolvingReplacement;
+    font = weighted ?: font;
+    if (font == nil) {
+        return nil;
+    }
+
+    @synchronized (menuBarFonts) {
+        menuBarFonts[key] = font;
+    }
+    return font;
+}
+
+static BOOL IsMenuBarFont(id font) {
+    if (menuBarFonts == nil) {
+        return NO;
+    }
+    @synchronized (menuBarFonts) {
+        for (NSFont *menuBarFont in menuBarFonts.objectEnumerator) {
+            if (menuBarFont == font) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static NSFont *(*originalMenuBarItemEffectiveFont)(id, SEL);
+static NSFont *(*originalStatusBarButtonCellFont)(id, SEL);
+
+static NSFont *ReplacementMenuBarItemEffectiveFont(id self, SEL command) {
+    NSFont *font = originalMenuBarItemEffectiveFont(self, command);
+    return MenuBarFont(font.pointSize, WeightForFont(font, font.fontName), NO) ?: font;
+}
+
+static NSFont *ReplacementStatusBarButtonCellFont(id self, SEL command) {
+    NSFont *font = originalStatusBarButtonCellFont(self, command);
+    return MenuBarFont(font.pointSize, WeightForFont(font, font.fontName), NO) ?: font;
+}
+
+static void InstallMenuBarFont(void) {
+    Method effectiveFont = class_getInstanceMethod(NSClassFromString(@"NSMenuBarItemView"),
+                                                   NSSelectorFromString(@"_effectiveFont"));
+    if (effectiveFont != NULL) {
+        originalMenuBarItemEffectiveFont = (NSFont *(*)(id, SEL))method_setImplementation(
+            effectiveFont,
+            (IMP)ReplacementMenuBarItemEffectiveFont);
+    }
+
+    // The cell inherits -font, so it gets its own override rather than changing every cell.
+    Class cellClass = NSClassFromString(@"NSStatusBarButtonCell");
+    Method cellFont = class_getInstanceMethod(cellClass, @selector(font));
+    if (cellFont != NULL) {
+        originalStatusBarButtonCellFont = (NSFont *(*)(id, SEL))method_getImplementation(cellFont);
+        if (!class_addMethod(cellClass,
+                             @selector(font),
+                             (IMP)ReplacementStatusBarButtonCellFont,
+                             method_getTypeEncoding(cellFont))) {
+            originalStatusBarButtonCellFont = (NSFont *(*)(id, SEL))method_setImplementation(
+                class_getInstanceMethod(cellClass, @selector(font)),
+                (IMP)ReplacementStatusBarButtonCellFont);
+        }
+    }
+}
+
 static CFAttributedStringRef CopyWithSFMonoFonts(CFAttributedStringRef attributedString) {
     if (attributedString == NULL) {
         return NULL;
@@ -472,7 +594,7 @@ static CFAttributedStringRef CopyWithSFMonoFonts(CFAttributedStringRef attribute
                      options:0
                   usingBlock:^(id value, NSRange range, BOOL *stop) {
         (void)stop;
-        if (value == nil) {
+        if (value == nil || IsMenuBarFont(value)) {
             return;
         }
 
@@ -838,10 +960,7 @@ static void UpdateClockLayer(CALayer *clockLayer) {
     }
 
     NSArray<NSDictionary<NSString *, NSString *> *> *tokens = CurrentClockTokens();
-    CTFontRef clockFont = CreateFileBackedSFMono(13.0, NSFontWeightSemibold, NO);
-    NSFont *font = clockFont == NULL
-        ? ResolveSFMono(13.0, NSFontWeightSemibold, NO)
-        : CFBridgingRelease(clockFont);
+    NSFont *font = MenuBarFont(13.0, NSFontWeightSemibold, YES);
     NSDictionary *measuringAttributes = @{NSFontAttributeName: font};
     CGFloat naturalWidth = 0.0;
     NSUInteger characterCount = 0;
@@ -870,7 +989,7 @@ static void UpdateClockLayer(CALayer *clockLayer) {
 
     CGFloat textHeight = ceil(font.ascender - font.descender + font.leading) + 2.0;
     CGFloat x = floor((clockLayer.bounds.size.width - totalWidth) * 0.5);
-    CGFloat y = floor((clockLayer.bounds.size.height - textHeight) * 0.5) - 2.5;
+    CGFloat y = floor((clockLayer.bounds.size.height - textHeight) * 0.5) + 1.5;
     NSMutableSet<NSString *> *activeKeys = [NSMutableSet setWithCapacity:tokens.count];
 
     [CATransaction begin];
@@ -1106,6 +1225,15 @@ void LoadFunction(void *gumInterceptor) {
             return;
         }
 
+        // These draw the menu bar's own items, which stay in the system font.
+        NSString *bundleIdentifier = NSBundle.mainBundle.bundleIdentifier;
+        if ([bundleIdentifier isEqualToString:@"com.apple.controlcenter"] ||
+            [bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"] ||
+            [bundleIdentifier isEqualToString:@"com.apple.systemuiserver"]) {
+            InstallClockAnimation();
+            return;
+        }
+
         ObserveFontPreference();
 
         Class fontClass = NSClassFromString(@"NSFont");
@@ -1160,6 +1288,6 @@ void LoadFunction(void *gumInterceptor) {
                            (IMP)ReplacementWeightedWidthFont);
 
         InstallCoreTextHooks(gumInterceptor);
-        InstallClockAnimation();
+        InstallMenuBarFont();
     });
 }

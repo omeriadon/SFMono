@@ -17,14 +17,18 @@ final class FontPreferenceStore {
 
     init() {
         let storedValue = UserDefaults.standard.string(forKey: Self.preferenceKey)
-        selection = storedValue == "sfCompactRounded"
-            ? .sfProRounded
-            : FontFamily(rawValue: storedValue ?? "") ?? .sfMono
+        selection = FontFamily(rawValue: storedValue ?? "") ?? .sfMono
     }
 
     private func saveSelection() {
         UserDefaults.standard.set(selection.rawValue, forKey: Self.preferenceKey)
         UserDefaults.standard.synchronize()
+        // Sandboxed apps read the choice from here, since they can't read these defaults.
+        try? selection.rawValue.write(
+            toFile: "/private/var/ammonia/core/tweaks/.sfmono-font",
+            atomically: true,
+            encoding: .utf8
+        )
         DistributedNotificationCenter.default().post(
             name: Self.notificationName,
             object: nil

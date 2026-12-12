@@ -4,6 +4,7 @@ enum FontFamily: String, CaseIterable, Identifiable {
     case sfMono
     case sfPro
     case sfProRounded
+    case sfCompactRounded
 
     var id: Self { self }
 
@@ -15,6 +16,8 @@ enum FontFamily: String, CaseIterable, Identifiable {
             "SF Pro"
         case .sfProRounded:
             "SF Pro Rounded"
+        case .sfCompactRounded:
+            "SF Compact Rounded"
         }
     }
 }
